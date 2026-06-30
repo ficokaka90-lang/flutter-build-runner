@@ -1,0 +1,116 @@
+name: Build Flutter APK (zip path OR url)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "ID job dari bot"
+        required: true
+      zip_path:
+        description: "Path zip di repo (uploads/xxx.zip). Kosongkan jika pakai zip_url"
+        required: false
+        default: ""
+      zip_url:
+        description: "Direct URL zip. Kosongkan jika pakai zip_path"
+        required: false
+        default: ""
+      chat_id:
+        description: "Telegram chat_id tujuan notif gagal"
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare workspace
+        id: prepare
+        run: |
+          set -e
+          mkdir -p work
+          cd work
+
+          if [ -n "${{ inputs.zip_url }}" ]; then
+            echo "MODE: zip_url"
+            curl -L --fail --retry 3 --retry-delay 2 "${{ inputs.zip_url }}" -o project.zip
+          elif [ -n "${{ inputs.zip_path }}" ]; then
+            echo "MODE: zip_path"
+            cp "../${{ inputs.zip_path }}" project.zip
+          else
+            echo "ERROR: zip_url atau zip_path wajib diisi."
+            exit 1
+          fi
+
+          unzip -q project.zip -d project
+
+          if [ ! -d "project" ] || [ -z "$(ls -A project)" ]; then
+            echo "ERROR: Hasil extract zip kosong / gagal."
+            exit 1
+          fi
+
+      - name: Flutter pub get
+        id: pubget
+        if: steps.prepare.outcome == 'success'
+        working-directory: work/project
+        run: flutter pub get
+
+      - name: Build APK (release)
+        id: buildapk
+        if: steps.pubget.outcome == 'success'
+        working-directory: work/project
+        run: flutter build apk --release 2>&1 | tee /home/runner/build_log.txt
+
+      - name: Collect outputs
+        if: steps.buildapk.outcome == 'success'
+        run: |
+          mkdir -p out
+          cp work/project/build/app/outputs/flutter-apk/app-release.apk "out/app-release-${{ inputs.job_id }}.apk"
+
+      - name: Upload artifact
+        if: steps.buildapk.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.job_id }}
+          path: out/*.apk
+
+      - name: Send error log to bot
+        if: failure()
+        run: |
+          set +e
+          LOG_FILE="/home/runner/build_log.txt"
+          JOB_ID="${{ inputs.job_id }}"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          if [ -f "$LOG_FILE" ]; then
+            TAIL_LOG=$(tail -n 35 "$LOG_FILE")
+          else
+            TAIL_LOG="(Gagal sebelum tahap build APK -- cek detail di link run)"
+          fi
+
+          ESCAPED_LOG=$(echo "$TAIL_LOG" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+
+          MESSAGE="❌ <b>BUILD GAGAL</b>
+JOB: ${JOB_ID}
+RUN: ${RUN_URL}
+
+<pre>${ESCAPED_LOG}</pre>"
+
+          curl -s -X POST "https://api.telegram.org/bot${{ secrets.BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ inputs.chat_id }}" \
+            -d parse_mode="HTML" \
+            --data-urlencode text="$MESSAGE"
